@@ -53,6 +53,8 @@ scenario('an automatically cancelled booking can return with the same UID and sy
   send(calendar(booking('one', day), cancelled('one', 1)));
   await syncIcal();
   assert.equal(cleaning(first.id).status, 'cancelled');
+  assert.ok(cleaning(first.id).cancelled_at);
+  assert.equal(cleaning(first.id).cancelled_by, null);
   assert.equal(all('SELECT id FROM stays').length, 0);
   send(calendar(booking('one', day, { sequence: 2 })));
   await syncIcal();
@@ -101,9 +103,10 @@ scenario('moving one of two linked bookings leaves the accepted cleaning for the
 });
 
 scenario('moving an assigned booking without another checkout keeps its cleaner and resets reminders', async (send) => {
-  send(calendar(booking('move', day)));
+  const tomorrow = '2026-11-23';
+  send(calendar(booking('move', tomorrow)));
   await syncIcal();
-  const original = activeOn(day)[0];
+  const original = activeOn(tomorrow)[0];
   const id = run("INSERT INTO users(login, name, role, pass_hash) VALUES ('cleaner', 'Cleaner', 'cleaner', '-')").lastInsertRowid;
   run("UPDATE cleanings SET status = 'accepted', cleaner_id = ?, reminded = 1 WHERE id = ?", id, original.id);
   setSetting('ical', [{ ...feedA, name: 'Renamed' }]);
@@ -116,6 +119,29 @@ scenario('moving an assigned booking without another checkout keeps its cleaner 
   assert.equal(moved.cleaner_id, Number(id));
   await syncIcal();
   assert.equal(all('SELECT id FROM notifications WHERE user_id = ?', id).length, 1);
+});
+
+scenario('moving a booking on cleaning day keeps today’s assignment for review', async (send) => {
+  const chief = run("INSERT INTO users(login, name, role, pass_hash) VALUES ('boss', 'Boss', 'chief', '-')").lastInsertRowid;
+  const cleaner = run("INSERT INTO users(login, name, role, pass_hash) VALUES ('cleaner', 'Cleaner', 'cleaner', '-')").lastInsertRowid;
+  send(calendar(booking('move', day)));
+  await syncIcal();
+  const original = activeOn(day)[0];
+  run("UPDATE cleanings SET status = 'accepted', cleaner_id = ? WHERE id = ?", cleaner, original.id);
+  send(calendar(booking('move', later)));
+  await syncIcal();
+  await syncIcal();
+  assert.equal(cleaning(original.id).date, day);
+  assert.equal(cleaning(original.id).status, 'accepted');
+  assert.equal(cleaning(original.id).booking_needs_review, 1);
+  assert.equal(activeOn(later)[0].status, 'unassigned');
+  assert.equal(all("SELECT id FROM notifications WHERE user_id = ? AND title = 'Подтвердите уборку'", chief).length, 1);
+  assert.equal(all('SELECT id FROM notifications WHERE user_id = ?', cleaner).length, 0);
+
+  send(calendar(booking('move', day)));
+  await syncIcal();
+  assert.equal(cleaning(original.id).booking_needs_review, 0);
+  assert.deepEqual(activeOn(day).map((c) => c.id), [original.id]);
 });
 
 scenario('a report actually done the day before cannot cover today, and active work is not moved', async (send) => {

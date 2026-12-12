@@ -276,6 +276,7 @@ function todayCard(c) {
         h('div', { style: { fontWeight: 600 } }, c.cleaner_name || 'Не назначена'),
         h('div.small.muted', `${TYPE[c.type]} · ${timeRange(c)}`)),
       statusPill(c)),
+    c.booking_needs_review && c.status !== 'done' && h('div.note-box.warn', { style: { marginTop: '12px' } }, 'Проверьте бронь. Уборка сохранена.'),
     ['in_progress', 'done'].includes(c.status) && h('div', { style: { marginTop: '14px' } },
       h('div.small.muted', { style: { marginBottom: '6px', display: 'flex', justifyContent: 'space-between' } },
         h('span', `Чек-лист ${c.done_items}/${c.total_items}`), h('span', c.videos ? `видео: ${c.videos}` : '')),

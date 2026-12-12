@@ -27,8 +27,9 @@ export function createCleaning({ date, start_time, end_time, type = 'regular', c
   const rates = getSetting('rates');
   const status = cleaner_id ? 'assigned' : 'unassigned';
   const r = run(
-    `INSERT INTO cleanings(date, start_time, end_time, type, cleaner_id, status, note, pay_amount, source, next_checkin)
-     VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO cleanings(id, date, start_time, end_time, type, cleaner_id, status, note, pay_amount, source, next_checkin)
+     VALUES (MAX(COALESCE((SELECT MAX(id) FROM cleanings), 0),
+       COALESCE((SELECT MAX(cleaning_id) FROM cleaning_audit), 0)) + 1,?,?,?,?,?,?,?,?,?,?)`,
     date, start_time || null, end_time || null, type, cleaner_id || null, status, note || null,
     Number.isFinite(+pay_amount) && pay_amount !== '' && pay_amount != null ? Math.round(+pay_amount) : rates[type] || 0,
     source, next_checkin);

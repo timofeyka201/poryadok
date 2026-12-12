@@ -6,6 +6,12 @@ import {
 import { pushState, subscribePush, isIos, isStandalone, refreshSummary } from '../app.js';
 import { attachSuggest } from '../suggest.js';
 
+export function cancellationBy(c) {
+  if (c.cancelled_by) return c.cancelled_by;
+  if (c.cancelled_manually) return 'вручную, имя не сохранено';
+  return c.cancelled_at ? 'автоматически, по бронированию' : 'неизвестно';
+}
+
 export function cleaningRow(c, { showDate = false } = {}) {
   const chief = isChief();
   const color = c.status === 'cancelled' ? 'var(--text-3)' : chief ? (c.cleaner_color || 'var(--text-3)') : 'var(--accent)';
@@ -45,11 +51,12 @@ export function reportRow(c, { showDate = false, showPay = false } = {}) {
 /** Создание или изменение уборки (шеф). */
 export function cleaningEditor({ cleaning, date } = {}) {
   const c = cleaning || {};
+  const started = c.status === 'in_progress' || (c.started_at && !c.finished_at);
   const f = {
-    date: h('input.input', { type: 'date', value: c.scheduled_date || c.date || date || todayYmd(), required: true }),
+    date: h('input.input', { type: 'date', value: c.scheduled_date || c.date || date || todayYmd(), required: true, disabled: !!started }),
     start: h('input.input', { type: 'time', value: c.start_time || '11:00' }),
     end: h('input.input', { type: 'time', value: c.end_time || '' }),
-    cleaner: h('select.select',
+    cleaner: h('select.select', { disabled: !!started },
       h('option', { value: '' }, 'Пока не назначать'),
       cleaners().map((u) => h('option', { value: u.id, selected: u.id === c.cleaner_id }, u.name))),
     pay: h('input.input', { type: 'number', inputmode: 'numeric', min: 0, step: 50, value: c.pay_amount ?? '', placeholder: 'По тарифу' }),

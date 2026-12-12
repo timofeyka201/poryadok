@@ -1,9 +1,9 @@
 import {
   h, icon, api, post, upload, state, isChief, section, row, statusPill, dayLabel, timeRange, TYPE, money, clear,
-  progressBar, act, toast, actionSheet, confirmAction, ago, fileSize, shortDate, timeOf, plural, avatar, compressImage, fullDate,
+  progressBar, act, toast, actionSheet, confirmAction, ago, fileSize, shortDate, timeOf, plural, avatar, compressImage, fullDate, sheet, field,
 } from '../core.js';
 import { compressVideo, canCompressVideo, keepAwake } from '../video-compress.js';
-import { cleaningEditor, assignSheet, problemSheet, addPurchaseSheet, progressBlock, accessBox, ratingStars } from './shared.js';
+import { cleaningEditor, assignSheet, problemSheet, addPurchaseSheet, progressBlock, accessBox, ratingStars, cancellationBy } from './shared.js';
 import { declineFlow } from './home.js';
 import { refresh, refreshSummary } from '../app.js';
 
@@ -14,6 +14,7 @@ export async function cleaningView({ id }) {
   const chief = isChief();
   const mine = c.cleaner_id === state.me.id;
   const working = mine && c.status === 'in_progress';
+  const started = c.status === 'in_progress' || (c.started_at && !c.finished_at);
   const needInspection = working && !c.inspection;
   const canCheck = working && !needInspection;
   const canReport = mine && ['in_progress', 'done'].includes(c.status);
@@ -31,7 +32,7 @@ export async function cleaningView({ id }) {
       h('div', { style: { flex: 1 } },
         h('div', { style: { fontWeight: 600 } }, c.cleaner_name || 'Не назначена'),
         h('div.small.muted', c.status === 'declined' ? 'отказалась' : c.cleaner_id ? 'уборщица' : 'выберите уборщицу')),
-      c.status !== 'done' && h('button.btn.tinted.small', { onclick: () => assignSheet(c).then((ok) => ok && reload()) }, c.cleaner_id ? 'Сменить' : 'Назначить')),
+      !started && !['done', 'cancelled'].includes(c.status) && h('button.btn.tinted.small', { onclick: () => assignSheet(c).then((ok) => ok && reload()) }, c.cleaner_id ? 'Сменить' : 'Назначить')),
     h('div', { style: { marginTop: '12px' } },
       c.start_time && kv('Выезд гостей / начало', c.start_time),
       c.source !== 'ical' && c.end_time && kv('Закончить до', c.end_time),
@@ -40,12 +41,16 @@ export async function cleaningView({ id }) {
       (chief || mine) && kv('Оплата', money(c.pay_amount)),
       c.started_at && kv('Начата', `${shortDate(c.started_at)}, ${timeOf(c.started_at)}`),
       c.finished_at && kv('Завершена', `${shortDate(c.finished_at)}, ${timeOf(c.finished_at)}`),
+      c.status === 'cancelled' && kv('Кто отменил', cancellationBy(c)),
+      c.status === 'cancelled' && c.cancelled_at && kv('Когда отменили', `${shortDate(c.cancelled_at)}, ${timeOf(c.cancelled_at)}`),
       c.inspection && kv('Осмотр после гостей', c.inspection === 'ok'
         ? `всё в порядке · ${timeOf(c.inspection_at)}`
         : h('span', { style: { color: 'var(--red)' } }, `найдены проблемы · ${timeOf(c.inspection_at)}`)),
       !c.inspection && c.status === 'done' && kv('Осмотр после гостей', 'не проводился'),
       chief && c.payout_id && kv('Выплата', 'выплачено')),
     c.note && h('div.note-box', { style: { marginTop: '12px' } }, c.note),
+    chief && c.booking_needs_review && !['done', 'cancelled'].includes(c.status) && h('div.note-box.warn', { style: { marginTop: '12px' } },
+      'Выезд изменился или исчез из календаря. Проверьте бронь. Уборка сохранена.'),
     c.access && !['done', 'cancelled'].includes(c.status) && h('div', { style: { marginTop: '12px' } },
       accessBox(c.access, chief ? 'Уборщица увидит это только в день уборки, после того как примет её' : null)),
     !c.access && c.access_exists && mine && ['assigned', 'accepted'].includes(c.status) && h('div.small.muted', { style: { marginTop: '12px' } },
@@ -296,14 +301,26 @@ export async function cleaningView({ id }) {
     'aria-label': 'Действия',
     onclick: async () => {
       const opts = [{ text: 'Изменить', value: 'edit' }];
-      if (!['done', 'cancelled'].includes(c.status)) opts.push({ text: 'Отменить уборку', value: 'cancel', destructive: true });
+      if (!started && !['done', 'cancelled'].includes(c.status)) opts.push({ text: 'Отменить уборку', value: 'cancel', destructive: true });
       if (c.status === 'cancelled') opts.push({ text: 'Восстановить', value: 'restore' });
-      if (!c.payout_id) opts.push({ text: 'Удалить навсегда', value: 'delete', destructive: true });
+      if (!started && !c.payout_id) opts.push({ text: 'Удалить навсегда', value: 'delete', destructive: true });
+      opts.push({ text: 'Журнал действий', value: 'audit' });
       const v = await actionSheet({ title: `${TYPE[c.type]} уборка · ${dayLabel(c.date)}`, actions: opts });
       if (v === 'edit') { if (await cleaningEditor({ cleaning: c })) reload(); }
       if (v === 'restore') { await act(null, () => api(`/cleanings/${c.id}`, { method: 'PATCH', body: {} }), 'Восстановлено'); reload(); }
-      if (v === 'cancel' && await confirmAction('Отменить уборку?', 'Отменить уборку', { destructive: true, message: c.cleaner_id ? `${c.cleaner_name} получит уведомление` : '' })) {
-        await act(null, () => post(`/cleanings/${c.id}/cancel`), 'Уборка отменена'); reload();
+      if (v === 'audit') location.hash = `#/audit/cleaning/${c.id}`;
+      if (v === 'cancel') {
+        const reason = h('textarea.textarea', { rows: 3, maxlength: 300, placeholder: 'Например, гости продлили бронь' });
+        const cancelled = await sheet({
+          title: 'Отменить уборку?', doneText: 'Отменить уборку',
+          build: () => h('div', field('Причина отмены', reason), c.cleaner_id && h('div.small.muted', `${c.cleaner_name} получит уведомление`)),
+          onDone: async () => {
+            if (!reason.value.trim()) throw new Error('Укажите причину отмены');
+            await post(`/cleanings/${c.id}/cancel`, { reason: reason.value.trim() });
+            return true;
+          },
+        });
+        if (cancelled) { toast('Уборка отменена'); reload(); }
       }
       if (v === 'delete' && await confirmAction('Удалить уборку?', 'Удалить', { destructive: true, message: 'Отчёт и видео тоже удалятся' })) {
         await act(null, () => api(`/cleanings/${c.id}`, { method: 'DELETE' }), 'Удалено');
