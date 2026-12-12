@@ -161,6 +161,9 @@ const MIGRATIONS = [
   ['cleanings', 'inspection_at', 'TEXT'],
   ['cleanings', 'rating', 'INTEGER'], // оценка шефа 1–5
   ['cleanings', 'cancelled_manually', 'INTEGER NOT NULL DEFAULT 0'],
+  ['cleanings', 'cancelled_at', 'TEXT'],
+  ['cleanings', 'cancelled_by', 'TEXT'],
+  ['cleanings', 'booking_needs_review', 'INTEGER NOT NULL DEFAULT 0'],
 ];
 
 export function createSchema(db) {

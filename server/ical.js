@@ -70,6 +70,9 @@ export function parseIcal(text) {
 }
 
 const pending = new Set(['unassigned', 'assigned', 'accepted', 'declined']);
+// В день выезда уборщица уже может быть в пути или на месте, даже если ещё не нажала «Начать».
+const protectAssignment = (c, day) => (c.started_at && !c.finished_at) || c.status === 'in_progress'
+  || (c.date === day && c.cleaner_id && ['assigned', 'accepted'].includes(c.status));
 const running = new WeakMap();
 const reportDay = (c) => (c.started_at || c.finished_at || c.date).slice(0, 10);
 const stayKey = (e) => `${e.start}/${e.end}`;
@@ -181,7 +184,7 @@ function updateCleanings(events, day, checkout, notices) {
     let c = matches.get(date);
     if (!c) {
       c = group.map((e) => e.cleaning).find((c) => c?.source === 'ical' && pending.has(c.status)
-        && !used.has(c.id) && datesForCleaning.get(c.id).size === 1);
+        && !protectAssignment(c, day) && !used.has(c.id) && datesForCleaning.get(c.id).size === 1);
       if (c) {
         run('UPDATE cleanings SET date = ?, reminded = 0 WHERE id = ?', date, c.id);
         if (c.cleaner_id) notices.push([c.cleaner_id, 'Уборка перенесена', `Новая дата: ${describe({ ...c, date })}`, `#/cleaning/${c.id}`]);
@@ -195,8 +198,21 @@ function updateCleanings(events, day, checkout, notices) {
   }
 
   for (const c of rows) {
-    if (c.source !== 'ical' || c.date < day || !pending.has(c.status) || !previouslyLinked.has(c.id) || used.has(c.id)) continue;
-    run("UPDATE cleanings SET status = 'cancelled', cancelled_manually = 0 WHERE id = ?", c.id);
+    if (used.has(c.id)) {
+      if (c.booking_needs_review) run('UPDATE cleanings SET booking_needs_review = 0 WHERE id = ?', c.id);
+      continue;
+    }
+    if (c.source !== 'ical' || c.date < day || !previouslyLinked.has(c.id)) continue;
+    if (protectAssignment(c, day)) {
+      if (!c.booking_needs_review) {
+        run('UPDATE cleanings SET booking_needs_review = 1 WHERE id = ?', c.id);
+        notices.push([chiefIds(), 'Подтвердите уборку', `${describe(c)} — выезд изменился или исчез из календаря. Уборка сохранена.`, `#/cleaning/${c.id}`]);
+      }
+      continue;
+    }
+    if (!pending.has(c.status)) continue;
+    run(`UPDATE cleanings SET status = 'cancelled', cancelled_manually = 0, cancelled_at = ?,
+      cancelled_by = NULL, booking_needs_review = 0 WHERE id = ?`, nowStr(), c.id);
     if (c.cleaner_id) notices.push([c.cleaner_id, 'Уборка отменена', `${describe(c)} — выезд больше не запланирован`, `#/cleaning/${c.id}`]);
     cancelled++;
   }

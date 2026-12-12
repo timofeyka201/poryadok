@@ -1,7 +1,7 @@
 import {
-  h, icon, api, state, clear, segmented, emptyState, money, plural, MONTHS_NOM, todayYmd, ymd,
+  h, icon, api, state, clear, segmented, emptyState, money, row, section, shortDate, timeOf, MONTHS_NOM, todayYmd, ymd,
 } from '../core.js';
-import { reportRow } from './shared.js';
+import { cancellationBy, reportRow } from './shared.js';
 
 const hist = { month: null, cleaner: 'all' }; // запоминаем выбор между переходами
 
@@ -14,8 +14,10 @@ export async function historyView() {
     const [y, m] = hist.month.split('-').map(Number);
     const from = `${hist.month}-01`;
     const to = ymd(new Date(y, m, 0));
-    let items = (await api(`/cleanings?from=${from}&to=${to}&status=done`)).reverse();
-    if (hist.cleaner !== 'all') items = items.filter((c) => c.cleaner_id === hist.cleaner);
+    let rows = (await api(`/cleanings?from=${from}&to=${to}&status=done,cancelled`)).reverse();
+    if (hist.cleaner !== 'all') rows = rows.filter((c) => c.cleaner_id === hist.cleaner);
+    const items = rows.filter((c) => c.status === 'done');
+    const cancelled = rows.filter((c) => c.status === 'cancelled');
 
     const sum = items.reduce((s, c) => s + c.pay_amount, 0);
     const incomplete = items.filter((c) => c.done_items < c.total_items).length;
@@ -34,10 +36,18 @@ export async function historyView() {
           kv('К оплате уборщицам', money(sum)),
           kv('С неполным чек-листом', incomplete, incomplete ? 'var(--orange)' : null),
           kv('Без видео', noVideo))),
-      h('div.section',
+      section('Завершённые', null,
         items.length
           ? h('div.group', items.map((c) => reportRow(c, { showDate: true, showPay: true })))
-          : h('div.card', emptyState('clock', 'В этом месяце завершённых уборок нет'))));
+          : h('div.card', emptyState('clock', 'В этом месяце завершённых уборок нет'))),
+      section('Отменённые', cancelled.length || null,
+        cancelled.length ? h('div.group', cancelled.map((c) => row({
+          icon: 'x', iconBg: 'var(--gray)',
+          title: `${shortDate(c.date)} · ${c.cleaner_name || 'Не назначена'}`,
+          sub: `Кто отменил: ${cancellationBy(c)}${c.cancelled_at ? ` · ${shortDate(c.cancelled_at)}, ${timeOf(c.cancelled_at)}` : ''}`,
+          chevron: true,
+          onclick: () => (location.hash = `#/cleaning/${c.id}`),
+        }))) : h('div.card', emptyState('clock', 'В этом месяце отменённых уборок нет'))));
   }
 
   function shift(delta) {
@@ -51,7 +61,7 @@ export async function historyView() {
     title: 'История уборок',
     back: '#/more',
     large: true,
-    subtitle: 'Завершённые уборки по месяцам',
+    subtitle: 'Завершённые и отменённые уборки по месяцам',
     content: [
       cleanerList.length > 1 && segmented(
         [['all', 'Все'], ...cleanerList.map((u) => [u.id, u.name])],

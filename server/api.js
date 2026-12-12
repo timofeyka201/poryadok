@@ -267,16 +267,20 @@ api.patch('/cleanings/:id', requireChief, (req, res) => {
     cleaner_id: b.cleaner_id !== undefined ? (b.cleaner_id ? +b.cleaner_id : null) : c.cleaner_id,
   };
   const reassigned = next.cleaner_id !== c.cleaner_id;
+  const started = c.status === 'in_progress' || (c.started_at && !c.finished_at);
+  if (started && (reassigned || next.date !== c.date)) fail(409, 'Нельзя перенести начатую уборку или сменить уборщицу');
   let status = c.status;
-  if (reassigned || c.status === 'cancelled') status = next.cleaner_id ? 'assigned' : 'unassigned';
+  if (c.status === 'cancelled' && started) status = 'in_progress';
+  else if (reassigned || c.status === 'cancelled') status = next.cleaner_id ? 'assigned' : 'unassigned';
   tx(() => {
     run(`UPDATE cleanings SET date=?, start_time=?, end_time=?, type=?, note=?, pay_amount=?, cleaner_id=?, status=?,
-         cancelled_manually = 0, decline_reason = CASE WHEN ? THEN NULL ELSE decline_reason END,
+         cancelled_manually = 0, cancelled_at = NULL, cancelled_by = NULL,
+         decline_reason = CASE WHEN ? THEN NULL ELSE decline_reason END,
          reminded = CASE WHEN ? THEN 0 ELSE reminded END
          WHERE id = ?`,
       next.date, next.start_time, next.end_time, next.type, next.note, next.pay_amount, next.cleaner_id, status,
       reassigned ? 1 : 0, reassigned || next.date !== c.date ? 1 : 0, c.id);
-    if (next.type !== c.type && !['in_progress', 'done'].includes(c.status)) fillChecklist(c.id, next.type);
+    if (next.type !== c.type && !started && c.status !== 'done') fillChecklist(c.id, next.type);
   });
   const updated = { ...c, ...next };
   if (reassigned) {
@@ -292,13 +296,16 @@ api.post('/cleanings/:id/cancel', requireChief, (req, res) => {
   const c = loadCleaning(req, req.params.id);
   if (c.status === 'done') fail(400, 'Уборка уже завершена');
   if (c.status === 'cancelled') return res.json({ ok: true });
-  run("UPDATE cleanings SET status = 'cancelled', cancelled_manually = 1 WHERE id = ?", c.id);
+  if (c.status === 'in_progress' || (c.started_at && !c.finished_at)) fail(409, 'Уборщица уже начала уборку');
+  run(`UPDATE cleanings SET status = 'cancelled', cancelled_manually = 1,
+    cancelled_at = ?, cancelled_by = ?, booking_needs_review = 0 WHERE id = ?`, nowStr(), req.user.name, c.id);
   if (c.cleaner_id) notify(c.cleaner_id, 'Уборка отменена', describe(c), `#/cleaning/${c.id}`);
   res.json({ ok: true });
 });
 
 api.delete('/cleanings/:id', requireChief, (req, res) => {
   const c = loadCleaning(req, req.params.id);
+  if (c.status === 'in_progress' || (c.started_at && !c.finished_at)) fail(409, 'Нельзя удалить начатую уборку');
   if (c.payout_id) fail(400, 'Уборка уже входит в выплату — её нельзя удалить');
   for (const m of all("SELECT filename FROM media WHERE owner_type = 'cleaning' AND owner_id = ?", c.id)) {
     fs.rm(path.join(UPLOAD_DIR, m.filename), { force: true }, () => {});
@@ -340,6 +347,8 @@ api.post('/cleanings/:id/decline', (req, res) => {
 
 api.post('/cleanings/:id/start', (req, res) => {
   const c = ownCleaning(req);
+  if (c.status === 'in_progress') return res.json({ ok: true });
+  if (c.status === 'cancelled') fail(409, 'Уборка отменена. Уточните у шефа, нужно ли начинать');
   if (!['assigned', 'accepted'].includes(c.status)) fail(400, 'Уборку нельзя начать в текущем статусе');
   run("UPDATE cleanings SET status = 'in_progress', started_at = ? WHERE id = ?", nowStr(), c.id);
   notify(chiefIds(), `${req.user.name} начала уборку`, describe(c), `#/cleaning/${c.id}`);
