@@ -63,6 +63,7 @@ export async function historyView() {
     large: true,
     subtitle: 'Завершённые и отменённые уборки по месяцам',
     content: [
+      h('a.btn.tinted.block', { href: '#/audit' }, 'Журнал действий'),
       cleanerList.length > 1 && segmented(
         [['all', 'Все'], ...cleanerList.map((u) => [u.id, u.name])],
         hist.cleaner,

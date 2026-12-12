@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { all, run, getSetting, setSetting, today, nowStr, tx, currentDb, ymd } from './db.js';
 import { createCleaning, describe } from './cleanings.js';
 import { notify, chiefIds } from './notify.js';
+import { calendarActor, cleaningStatus, recordCleaningEvent } from './cleaning-audit.js';
 
 function unfold(text) {
   return text.replace(/\r\n/g, '\n').replace(/\n[ \t]/g, '').split('\n');
@@ -83,35 +84,54 @@ function saveStatus(ok, message) {
   return status;
 }
 
-export function syncIcal() {
+export function syncIcal(actor = calendarActor) {
   const db = currentDb();
-  if (!running.has(db)) running.set(db, syncFeeds().finally(() => running.delete(db)));
+  if (!running.has(db)) {
+    running.set(db, syncFeeds(actor).catch((error) => {
+      recordCleaningEvent(null, actor, 'Ошибка синхронизации iCal', 'Внутренняя ошибка при синхронизации', 'failed');
+      throw error;
+    }).finally(() => running.delete(db)));
+  } else if (actor.id) {
+    recordCleaningEvent(null, actor, 'Запрошена синхронизация iCal', 'Использован уже начатый запуск');
+  }
   return running.get(db);
 }
 
-async function syncFeeds() {
+async function syncFeeds(actor) {
   const settings = getSetting('ical');
   const feeds = [...new Map(settings.filter((f) => f.url).map((f) => [f.url, f])).values()];
   const results = await Promise.allSettled(feeds.map(async (f) => {
-    const res = await fetch(f.url, { signal: AbortSignal.timeout(20000) });
+    let res;
+    let contents;
+    try {
+      res = await fetch(f.url, { signal: AbortSignal.timeout(20000) });
+      if (res.ok) contents = await res.text();
+    } catch (error) {
+      throw new Error(error.name === 'TimeoutError' ? 'Превышено время ожидания' : 'Не удалось прочитать календарь');
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const feedId = createHash('sha256').update(f.url).digest('hex');
-    return parseIcal(await res.text()).map((e) => ({
-      ...e, uid: `feed:${feedId}:${e.uid}`, legacyUid: `${f.name}:${e.uid}`,
+    return parseIcal(contents).map((e) => ({
+      ...e, uid: `feed:${feedId}:${e.uid}`, legacyUid: `${f.name}:${e.uid}`, feedName: f.name,
     }));
   }));
   if (JSON.stringify(settings) !== JSON.stringify(getSetting('ical'))) {
+    recordCleaningEvent(null, actor, 'Ошибка синхронизации iCal', 'Список календарей изменился во время загрузки', 'failed');
     return saveStatus(false, 'Список календарей изменился во время загрузки. Повторите синхронизацию.');
   }
   const errors = results.flatMap((r, i) => r.status === 'rejected' ? [`${feeds[i].name}: ${r.reason.message}`] : []);
-  if (errors.length) return saveStatus(false, `Календарь не изменён. Ошибки: ${errors.join('; ')}`);
+  if (errors.length) {
+    recordCleaningEvent(null, actor, 'Ошибка синхронизации iCal', `Сохранён предыдущий календарь. ${errors.join('; ')}`, 'failed');
+    return saveStatus(false, `Календарь не изменён. Ошибки: ${errors.join('; ')}`);
+  }
 
   const events = results.flatMap((r) => r.value);
   const { checkout, checkin } = getSetting('times');
   const day = today();
   const notices = [];
   const status = tx(() => {
-    const { created, cancelled } = updateCleanings(events, day, checkout, notices);
+    const syncId = recordCleaningEvent(null, actor, 'Применена синхронизация iCal', `Календарей: ${feeds.length}. Записей получено: ${events.length}`);
+    const { created, cancelled } = updateCleanings(events, day, checkout, notices, syncId);
     run("DELETE FROM stays WHERE source = 'ical' AND checkout >= ?", day);
     const seen = new Set();
     for (const e of events) {
@@ -127,7 +147,7 @@ async function syncFeeds() {
   return status;
 }
 
-function updateCleanings(events, day, checkout, notices) {
+function updateCleanings(events, day, checkout, notices, syncId) {
   const rows = all('SELECT * FROM cleanings ORDER BY id');
   const byId = new Map(rows.map((c) => [c.id, c]));
   const links = new Map(all('SELECT uid, cleaning_id FROM ical_links').map((link) => [link.uid, link.cleaning_id]));
@@ -183,13 +203,17 @@ function updateCleanings(events, day, checkout, notices) {
   for (const [date, group] of groups) {
     let c = matches.get(date);
     if (!c) {
+      const calendars = [...new Set(group.map((e) => e.feedName))].filter(Boolean).join(', ');
+      const source = calendars ? ` · Календари: ${calendars}` : '';
       c = group.map((e) => e.cleaning).find((c) => c?.source === 'ical' && pending.has(c.status)
         && !protectAssignment(c, day) && !used.has(c.id) && datesForCleaning.get(c.id).size === 1);
       if (c) {
         run('UPDATE cleanings SET date = ?, reminded = 0 WHERE id = ?', date, c.id);
+        recordCleaningEvent({ ...c, date }, calendarActor, 'Уборка перенесена', `Дата выезда: ${c.date} → ${date}${source}`, 'applied', syncId);
         if (c.cleaner_id) notices.push([c.cleaner_id, 'Уборка перенесена', `Новая дата: ${describe({ ...c, date })}`, `#/cleaning/${c.id}`]);
       } else {
         c = createCleaning({ date, start_time: checkout, source: 'ical' });
+        recordCleaningEvent(c, calendarActor, 'Создана уборка', `Подтверждён выезд из бронирования${source}`, 'applied', syncId);
         created++;
       }
     }
@@ -199,13 +223,21 @@ function updateCleanings(events, day, checkout, notices) {
 
   for (const c of rows) {
     if (used.has(c.id)) {
-      if (c.booking_needs_review) run('UPDATE cleanings SET booking_needs_review = 0 WHERE id = ?', c.id);
+      if (c.booking_needs_review) {
+        run('UPDATE cleanings SET booking_needs_review = 0 WHERE id = ?', c.id);
+        recordCleaningEvent(c, calendarActor, 'Выезд подтверждён', 'Бронь на дату уборки снова есть в календаре', 'applied', syncId);
+      }
       continue;
     }
     if (c.source !== 'ical' || c.date < day || !previouslyLinked.has(c.id)) continue;
+    const connectedDates = [...(datesForCleaning.get(c.id) || [])];
+    const reason = connectedDates.length
+      ? `Даты связанных выездов: ${connectedDates.sort().join(', ')}. Эта уборка не выбрана для них.`
+      : 'Связанный выезд отсутствует в загруженных календарях';
     if (protectAssignment(c, day)) {
       if (!c.booking_needs_review) {
         run('UPDATE cleanings SET booking_needs_review = 1 WHERE id = ?', c.id);
+        recordCleaningEvent(c, calendarActor, 'Назначение сохранено', `${reason} · Статус: ${cleaningStatus(c.status)}`, 'blocked', syncId);
         notices.push([chiefIds(), 'Подтвердите уборку', `${describe(c)} — выезд изменился или исчез из календаря. Уборка сохранена.`, `#/cleaning/${c.id}`]);
       }
       continue;
@@ -213,6 +245,7 @@ function updateCleanings(events, day, checkout, notices) {
     if (!pending.has(c.status)) continue;
     run(`UPDATE cleanings SET status = 'cancelled', cancelled_manually = 0, cancelled_at = ?,
       cancelled_by = NULL, booking_needs_review = 0 WHERE id = ?`, nowStr(), c.id);
+    recordCleaningEvent(c, calendarActor, 'Уборка отменена', `${reason} · Статус до отмены: ${cleaningStatus(c.status)}`, 'applied', syncId);
     if (c.cleaner_id) notices.push([c.cleaner_id, 'Уборка отменена', `${describe(c)} — выезд больше не запланирован`, `#/cleaning/${c.id}`]);
     cancelled++;
   }

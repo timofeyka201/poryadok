@@ -63,6 +63,22 @@ CREATE TABLE IF NOT EXISTS cleanings (
   created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_cleanings_date ON cleanings(date);
+-- Журнал переживает удаление уборки. Назначенные идентификаторы уборок не используются повторно.
+CREATE TABLE IF NOT EXISTS cleaning_audit (
+  id INTEGER PRIMARY KEY,
+  cleaning_id INTEGER,
+  cleaning_date TEXT,
+  actor_id INTEGER,
+  actor_name TEXT NOT NULL,
+  actor_role TEXT NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT,
+  outcome TEXT NOT NULL,
+  sync_id INTEGER,
+  happened_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cleaning_audit_cleaning ON cleaning_audit(cleaning_id, id);
+CREATE INDEX IF NOT EXISTS idx_cleaning_audit_sync ON cleaning_audit(sync_id, id);
 CREATE TABLE IF NOT EXISTS ical_links (
   uid TEXT PRIMARY KEY,
   cleaning_id INTEGER NOT NULL REFERENCES cleanings(id) ON DELETE CASCADE

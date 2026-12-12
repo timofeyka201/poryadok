@@ -10,6 +10,7 @@ import { login, logout, requireAuth, requireChief } from './auth.js';
 import { notify, notifyMerged, chiefIds, cleanerIds, saveSubscription, vapidPublicKey } from './notify.js';
 import { createCleaning, fillChecklist, syncOpenChecklists, describe, ruDate, TYPE_LABEL } from './cleanings.js';
 import { syncIcal } from './ical.js';
+import { cleaningStatus, describeCleaningEdit, recordCleaningEvent } from './cleaning-audit.js';
 
 export const api = express.Router();
 
@@ -37,6 +38,16 @@ class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 const fail = (status, message) => { throw new HttpError(status, message); };
+function rejectCleaningAction(req, c, action, status, message) {
+  recordCleaningEvent(c, req.user, action, `${message} · Статус: ${cleaningStatus(c.status)}`, 'blocked');
+  fail(status, message);
+}
+function changeCleaning(req, c, action, detail, change) {
+  return tx(() => {
+    change();
+    recordCleaningEvent(c, req.user, action, detail);
+  });
+}
 // Express 5 сам ловит ошибки из async-обработчиков
 const isChief = (req) => req.user.role === 'chief';
 
@@ -129,6 +140,32 @@ api.get('/cleanings', (req, res) => {
     }
   }
   res.json(rows.map(withBookingSchedule));
+});
+
+api.get('/cleaning-audit', requireChief, (req, res) => {
+  const where = [];
+  const params = [];
+  if (req.query.scope === 'cleanings') where.push('a.cleaning_id IS NOT NULL');
+  if (req.query.scope === 'settings') where.push('a.cleaning_id IS NULL');
+  for (const [key, clause] of [['cleaning_id', 'a.cleaning_id = ?'], ['before', 'a.id < ?']]) {
+    if (req.query[key] === undefined) continue;
+    const value = Number(req.query[key]);
+    if (!Number.isSafeInteger(value) || value <= 0) fail(400, 'Неверный номер записи');
+    where.push(clause);
+    params.push(value);
+  }
+  if (req.query.sync_id !== undefined) {
+    const value = Number(req.query.sync_id);
+    if (!Number.isSafeInteger(value) || value <= 0) fail(400, 'Неверный номер синхронизации');
+    where.push('(a.sync_id = ? OR a.id = ?)');
+    params.push(value, value);
+  }
+  const events = all(`SELECT a.*, c.id IS NOT NULL AS cleaning_exists,
+    EXISTS(SELECT 1 FROM cleaning_audit child WHERE child.sync_id = a.id) AS has_sync_details
+    FROM cleaning_audit a LEFT JOIN cleanings c ON c.id = a.cleaning_id
+    ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY a.id DESC LIMIT 51`, ...params);
+  const next = events.length > 50 ? events[49].id : null;
+  res.json({ events: events.slice(0, 50), next });
 });
 
 /**
@@ -228,7 +265,8 @@ api.post('/stays', requireChief, (req, res) => {
     const date = checkout.slice(0, 10);
     if (!get(`SELECT id FROM cleanings c WHERE (${CLEANING_DAY}) = ? AND status != 'cancelled'
       AND (status != 'done' OR finished_at >= ?)`, date, checkout)) {
-      createCleaning({ date, start_time: checkout.slice(11, 16) });
+      const c = createCleaning({ date, start_time: checkout.slice(11, 16) });
+      recordCleaningEvent(c, req.user, 'Создана уборка', 'После ручной записи о проживании');
     }
   });
   res.json({ ok: true });
@@ -236,20 +274,33 @@ api.post('/stays', requireChief, (req, res) => {
 
 api.post('/stays/:id/checkout', requireChief, (req, res) => {
   const now = nowStr().slice(0, 16);
-  run('UPDATE stays SET checkout = ? WHERE id = ? AND checkout > ?', now, req.params.id, now);
+  tx(() => {
+    const stay = get('SELECT checkout FROM stays WHERE id = ? AND checkout > ?', req.params.id, now);
+    if (!stay) return;
+    run('UPDATE stays SET checkout = ? WHERE id = ?', now, req.params.id);
+    recordCleaningEvent(null, req.user, 'Отмечен фактический выезд', `${stay.checkout} → ${now}`);
+  });
   res.json({ ok: true });
 });
 
 // шеф отмечает, что квартира уже убрана (например, уборку сделали без приложения)
 api.post('/apartment/cleaned', requireChief, (req, res) => {
-  setSetting('manual_clean_at', nowStr());
+  tx(() => {
+    setSetting('manual_clean_at', nowStr());
+    recordCleaningEvent(null, req.user, 'Квартира отмечена убранной вручную');
+  });
   res.json({ ok: true });
 });
 
 api.post('/cleanings', requireChief, (req, res) => {
   const b = req.body;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(b.date || '')) fail(400, 'Укажите дату');
-  const c = tx(() => createCleaning({ ...b, cleaner_id: b.cleaner_id ? +b.cleaner_id : null }));
+  const c = tx(() => {
+    const created = createCleaning({ ...b, cleaner_id: b.cleaner_id ? +b.cleaner_id : null });
+    recordCleaningEvent(created, req.user, 'Создана уборка', created.cleaner_id
+      ? describeCleaningEdit({ ...created, cleaner_id: null }, created) : 'Без назначения');
+    return created;
+  });
   if (c.cleaner_id) notify(c.cleaner_id, 'Новая уборка', `${TYPE_LABEL[c.type]} · ${describe(c)}`, `#/cleaning/${c.id}`);
   res.json(c);
 });
@@ -268,7 +319,9 @@ api.patch('/cleanings/:id', requireChief, (req, res) => {
   };
   const reassigned = next.cleaner_id !== c.cleaner_id;
   const started = c.status === 'in_progress' || (c.started_at && !c.finished_at);
-  if (started && (reassigned || next.date !== c.date)) fail(409, 'Нельзя перенести начатую уборку или сменить уборщицу');
+  if (started && (reassigned || next.date !== c.date)) {
+    rejectCleaningAction(req, c, 'Изменение назначения', 409, 'Нельзя перенести начатую уборку или сменить уборщицу');
+  }
   let status = c.status;
   if (c.status === 'cancelled' && started) status = 'in_progress';
   else if (reassigned || c.status === 'cancelled') status = next.cleaner_id ? 'assigned' : 'unassigned';
@@ -281,6 +334,9 @@ api.patch('/cleanings/:id', requireChief, (req, res) => {
       next.date, next.start_time, next.end_time, next.type, next.note, next.pay_amount, next.cleaner_id, status,
       reassigned ? 1 : 0, reassigned || next.date !== c.date ? 1 : 0, c.id);
     if (next.type !== c.type && !started && c.status !== 'done') fillChecklist(c.id, next.type);
+    const updated = { ...c, ...next, status };
+    const detail = describeCleaningEdit(c, updated);
+    if (detail) recordCleaningEvent(updated, req.user, c.status === 'cancelled' ? 'Уборка восстановлена' : 'Уборка изменена', detail);
   });
   const updated = { ...c, ...next };
   if (reassigned) {
@@ -294,26 +350,30 @@ api.patch('/cleanings/:id', requireChief, (req, res) => {
 
 api.post('/cleanings/:id/cancel', requireChief, (req, res) => {
   const c = loadCleaning(req, req.params.id);
-  if (c.status === 'done') fail(400, 'Уборка уже завершена');
+  if (c.status === 'done') rejectCleaningAction(req, c, 'Отмена уборки', 400, 'Уборка уже завершена');
   if (c.status === 'cancelled') return res.json({ ok: true });
-  if (c.status === 'in_progress' || (c.started_at && !c.finished_at)) fail(409, 'Уборщица уже начала уборку');
-  run(`UPDATE cleanings SET status = 'cancelled', cancelled_manually = 1,
-    cancelled_at = ?, cancelled_by = ?, booking_needs_review = 0 WHERE id = ?`, nowStr(), req.user.name, c.id);
+  if (c.status === 'in_progress' || (c.started_at && !c.finished_at)) {
+    rejectCleaningAction(req, c, 'Отмена уборки', 409, 'Уборщица уже начала уборку');
+  }
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 300) : '';
+  changeCleaning(req, c, 'Уборка отменена', `${reason || 'Причина не указана'} · Статус до отмены: ${cleaningStatus(c.status)}`, () => {
+    run(`UPDATE cleanings SET status = 'cancelled', cancelled_manually = 1,
+      cancelled_at = ?, cancelled_by = ?, booking_needs_review = 0 WHERE id = ?`, nowStr(), req.user.name, c.id);
+  });
   if (c.cleaner_id) notify(c.cleaner_id, 'Уборка отменена', describe(c), `#/cleaning/${c.id}`);
   res.json({ ok: true });
 });
 
 api.delete('/cleanings/:id', requireChief, (req, res) => {
   const c = loadCleaning(req, req.params.id);
-  if (c.status === 'in_progress' || (c.started_at && !c.finished_at)) fail(409, 'Нельзя удалить начатую уборку');
-  if (c.payout_id) fail(400, 'Уборка уже входит в выплату — её нельзя удалить');
-  for (const m of all("SELECT filename FROM media WHERE owner_type = 'cleaning' AND owner_id = ?", c.id)) {
-    fs.rm(path.join(UPLOAD_DIR, m.filename), { force: true }, () => {});
-  }
-  tx(() => {
+  if (c.status === 'in_progress' || (c.started_at && !c.finished_at)) rejectCleaningAction(req, c, 'Удаление уборки', 409, 'Нельзя удалить начатую уборку');
+  if (c.payout_id) rejectCleaningAction(req, c, 'Удаление уборки', 400, 'Уборка уже входит в выплату — её нельзя удалить');
+  const media = all("SELECT filename FROM media WHERE owner_type = 'cleaning' AND owner_id = ?", c.id);
+  changeCleaning(req, c, 'Уборка удалена', `Статус до удаления: ${cleaningStatus(c.status)}`, () => {
     run("DELETE FROM media WHERE owner_type = 'cleaning' AND owner_id = ?", c.id);
     run('DELETE FROM cleanings WHERE id = ?', c.id);
   });
+  for (const m of media) fs.rm(path.join(UPLOAD_DIR, m.filename), { force: true }, () => {});
   res.json({ ok: true });
 });
 
@@ -326,18 +386,22 @@ function ownCleaning(req, id = req.params.id) {
 
 api.post('/cleanings/:id/accept', (req, res) => {
   const c = ownCleaning(req);
-  if (!['assigned', 'declined'].includes(c.status)) fail(400, 'Уборку нельзя принять в текущем статусе');
-  run("UPDATE cleanings SET status = 'accepted', decline_reason = NULL WHERE id = ?", c.id);
+  if (!['assigned', 'declined'].includes(c.status)) rejectCleaningAction(req, c, 'Принятие уборки', 400, 'Уборку нельзя принять в текущем статусе');
+  changeCleaning(req, c, 'Уборка принята', `Прежний статус: ${cleaningStatus(c.status)}`, () => {
+    run("UPDATE cleanings SET status = 'accepted', decline_reason = NULL WHERE id = ?", c.id);
+  });
   notify(chiefIds(), `${req.user.name} приняла уборку`, describe(c), `#/cleaning/${c.id}`);
   res.json({ ok: true });
 });
 
 api.post('/cleanings/:id/decline', (req, res) => {
   const c = ownCleaning(req);
-  if (!['assigned', 'accepted'].includes(c.status)) fail(400, 'Уборку нельзя отклонить в текущем статусе');
+  if (!['assigned', 'accepted'].includes(c.status)) rejectCleaningAction(req, c, 'Отказ от уборки', 400, 'Уборку нельзя отклонить в текущем статусе');
   const reason = String(req.body.reason || '').trim();
-  run("UPDATE cleanings SET status = 'declined', decline_reason = ? WHERE id = ?", reason || null, c.id);
-  run('INSERT INTO declines(cleaning_id, user_id) VALUES(?, ?)', c.id, req.user.id);
+  changeCleaning(req, c, 'Отказ от уборки', reason ? 'Причина указана в карточке уборки' : 'Причина не указана', () => {
+    run("UPDATE cleanings SET status = 'declined', decline_reason = ? WHERE id = ?", reason || null, c.id);
+    run('INSERT INTO declines(cleaning_id, user_id) VALUES(?, ?)', c.id, req.user.id);
+  });
   const next = candidatesFor({ ...c, status: 'declined' }).find((x) => x.suggested);
   notify(chiefIds(), `${req.user.name} отказалась от уборки`,
     `${describe(c)}${reason ? ' — ' + reason : ''}. `
@@ -348,18 +412,22 @@ api.post('/cleanings/:id/decline', (req, res) => {
 api.post('/cleanings/:id/start', (req, res) => {
   const c = ownCleaning(req);
   if (c.status === 'in_progress') return res.json({ ok: true });
-  if (c.status === 'cancelled') fail(409, 'Уборка отменена. Уточните у шефа, нужно ли начинать');
-  if (!['assigned', 'accepted'].includes(c.status)) fail(400, 'Уборку нельзя начать в текущем статусе');
-  run("UPDATE cleanings SET status = 'in_progress', started_at = ? WHERE id = ?", nowStr(), c.id);
+  if (c.status === 'cancelled') rejectCleaningAction(req, c, 'Начало уборки', 409, 'Уборка отменена. Уточните у шефа, нужно ли начинать');
+  if (!['assigned', 'accepted'].includes(c.status)) rejectCleaningAction(req, c, 'Начало уборки', 400, 'Уборку нельзя начать в текущем статусе');
+  changeCleaning(req, c, 'Уборка начата', `Прежний статус: ${cleaningStatus(c.status)}`, () => {
+    run("UPDATE cleanings SET status = 'in_progress', started_at = ? WHERE id = ?", nowStr(), c.id);
+  });
   notify(chiefIds(), `${req.user.name} начала уборку`, describe(c), `#/cleaning/${c.id}`);
   res.json({ ok: true });
 });
 
 api.post('/cleanings/:id/finish', (req, res) => {
   const c = ownCleaning(req);
-  if (c.status !== 'in_progress') fail(400, 'Сначала начните уборку');
+  if (c.status !== 'in_progress') rejectCleaningAction(req, c, 'Завершение уборки', 400, 'Сначала начните уборку');
   const comment = req.body.comment !== undefined ? String(req.body.comment).trim() || null : c.comment;
-  run("UPDATE cleanings SET status = 'done', finished_at = ?, comment = ? WHERE id = ?", nowStr(), comment, c.id);
+  changeCleaning(req, c, 'Уборка завершена', `Чек-лист: ${c.done_items} из ${c.total_items}`, () => {
+    run("UPDATE cleanings SET status = 'done', finished_at = ?, comment = ? WHERE id = ?", nowStr(), comment, c.id);
+  });
   const missed = c.total_items - c.done_items;
   notify(chiefIds(), `${req.user.name} закончила уборку`,
     `${describe(c)} · чек-лист ${missed ? `${c.done_items} из ${c.total_items} — не выполнено: ${missed}` : 'выполнен полностью'}`
@@ -369,7 +437,10 @@ api.post('/cleanings/:id/finish', (req, res) => {
 
 api.post('/cleanings/:id/comment', (req, res) => {
   const c = ownCleaning(req);
-  run('UPDATE cleanings SET comment = ? WHERE id = ?', String(req.body.comment || '').trim() || null, c.id);
+  const comment = String(req.body.comment || '').trim() || null;
+  if (comment !== c.comment) changeCleaning(req, c, 'Комментарий к отчёту изменён', null, () => {
+    run('UPDATE cleanings SET comment = ? WHERE id = ?', comment, c.id);
+  });
   res.json({ ok: true });
 });
 
@@ -377,13 +448,15 @@ api.post('/checklist/:itemId/toggle', (req, res) => {
   const item = get('SELECT * FROM checklist_items WHERE id = ?', req.params.itemId);
   if (!item) fail(404, 'Пункт не найден');
   const c = ownCleaning(req, item.cleaning_id);
-  if (c.status !== 'in_progress') fail(400, 'Нажмите «Начать уборку», чтобы отмечать пункты');
-  if (!c.inspection) fail(400, 'Сначала осмотрите квартиру после гостей');
+  if (c.status !== 'in_progress') rejectCleaningAction(req, c, 'Отметка в чек-листе', 400, 'Сначала начните уборку');
+  if (!c.inspection) rejectCleaningAction(req, c, 'Отметка в чек-листе', 400, 'Сначала осмотрите квартиру после гостей');
   if (!item.done && item.photo_required && !get('SELECT id FROM media WHERE item_id = ?', item.id)) {
-    fail(400, 'Для этого пункта нужно фото');
+    rejectCleaningAction(req, c, 'Отметка в чек-листе', 400, 'Для этого пункта нужно фото');
   }
   const done = item.done ? 0 : 1;
-  run('UPDATE checklist_items SET done = ?, done_at = ? WHERE id = ?', done, done ? nowStr() : null, item.id);
+  changeCleaning(req, c, done ? 'Отмечен пункт чек-листа' : 'Снята отметка чек-листа', `${item.section}: ${item.text}`, () => {
+    run('UPDATE checklist_items SET done = ?, done_at = ? WHERE id = ?', done, done ? nowStr() : null, item.id);
+  });
   res.json({ done });
 });
 
@@ -392,10 +465,10 @@ api.post('/checklist/:itemId/photo', upload.single('photo'), (req, res) => {
   const item = get('SELECT * FROM checklist_items WHERE id = ?', req.params.itemId);
   if (!item) fail(404, 'Пункт не найден');
   const c = ownCleaning(req, item.cleaning_id);
-  if (c.status !== 'in_progress') fail(400, 'Нажмите «Начать уборку», чтобы отмечать пункты');
-  if (!c.inspection) fail(400, 'Сначала осмотрите квартиру после гостей');
-  if (!req.file) fail(400, 'Нужна фотография');
-  tx(() => {
+  if (c.status !== 'in_progress') rejectCleaningAction(req, c, 'Фото к чек-листу', 400, 'Сначала начните уборку');
+  if (!c.inspection) rejectCleaningAction(req, c, 'Фото к чек-листу', 400, 'Сначала осмотрите квартиру после гостей');
+  if (!req.file) rejectCleaningAction(req, c, 'Фото к чек-листу', 400, 'Нужна фотография');
+  changeCleaning(req, c, 'Пункт подтверждён фото', `${item.section}: ${item.text}`, () => {
     saveMedia([req.file], 'cleaning', c.id, req.user.id, item.id);
     run('UPDATE checklist_items SET done = 1, done_at = ? WHERE id = ?', nowStr(), item.id);
   });
@@ -405,16 +478,18 @@ api.post('/checklist/:itemId/photo', upload.single('photo'), (req, res) => {
 // осмотр после гостей — первый шаг уборки
 api.post('/cleanings/:id/inspection', (req, res) => {
   const c = ownCleaning(req);
-  if (c.status !== 'in_progress') fail(400, 'Сначала начните уборку');
+  if (c.status !== 'in_progress') rejectCleaningAction(req, c, 'Осмотр квартиры', 400, 'Сначала начните уборку');
   const result = req.body.result === 'issues' ? 'issues' : 'ok';
-  run('UPDATE cleanings SET inspection = ?, inspection_at = ? WHERE id = ?', result, nowStr(), c.id);
+  changeCleaning(req, c, 'Осмотр квартиры', result === 'issues' ? 'Найдены проблемы' : 'Всё в порядке', () => {
+    run('UPDATE cleanings SET inspection = ?, inspection_at = ? WHERE id = ?', result, nowStr(), c.id);
+  });
   res.json({ ok: true });
 });
 
 api.post('/cleanings/:id/media', upload.array('files', 10), (req, res) => {
   const c = ownCleaning(req);
-  if (!req.files?.length) fail(400, 'Можно загружать только видео и фото');
-  saveMedia(req.files, 'cleaning', c.id, req.user.id);
+  if (!req.files?.length) rejectCleaningAction(req, c, 'Загрузка отчёта', 400, 'Можно загружать только видео и фото');
+  changeCleaning(req, c, 'Файлы добавлены к отчёту', `Количество: ${req.files.length}`, () => saveMedia(req.files, 'cleaning', c.id, req.user.id));
   if (c.status === 'done') notify(chiefIds(), `${req.user.name} добавила видео к отчёту`, describe(c), `#/cleaning/${c.id}`);
   res.json({ ok: true });
 });
@@ -424,8 +499,12 @@ api.delete('/media/:id', (req, res) => {
   const m = get('SELECT * FROM media WHERE id = ?', req.params.id);
   if (!m) fail(404, 'Файл не найден');
   if (!isChief(req) && m.uploaded_by !== req.user.id) fail(403, 'Можно удалять только свои файлы');
+  const cleaning = m.owner_type === 'cleaning' && get('SELECT id, date FROM cleanings WHERE id = ?', m.owner_id);
+  if (cleaning) changeCleaning(req, cleaning, 'Файл отчёта удалён', m.kind === 'video' ? 'Видео' : 'Фото', () => {
+    run('DELETE FROM media WHERE id = ?', m.id);
+  });
+  else run('DELETE FROM media WHERE id = ?', m.id);
   fs.rm(path.join(UPLOAD_DIR, m.filename), { force: true }, () => {});
-  run('DELETE FROM media WHERE id = ?', m.id);
   res.json({ ok: true });
 });
 
@@ -564,7 +643,10 @@ api.post('/payouts', requireChief, (req, res) => {
     const r = run('INSERT INTO payouts(cleaner_id, amount, cleanings_sum, purchases_sum, note) VALUES(?,?,?,?,?)',
       cleanerId, b.total, b.cleanings_sum, b.purchases_sum, req.body.note || null);
     const id = Number(r.lastInsertRowid);
-    for (const c of b.cleanings) run('UPDATE cleanings SET payout_id = ? WHERE id = ?', id, c.id);
+    for (const c of b.cleanings) {
+      run('UPDATE cleanings SET payout_id = ? WHERE id = ?', id, c.id);
+      recordCleaningEvent(c, req.user, 'Уборка включена в выплату', `Выплата №${id}`);
+    }
     for (const p of b.purchases) run('UPDATE purchases SET payout_id = ? WHERE id = ?', id, p.id);
   });
   notify(cleanerId, 'Выплата', `${b.total.toLocaleString('ru-RU')} ₽: уборки ${b.cleanings.length} шт.${b.purchases_sum ? `, покупки ${b.purchases_sum} ₽` : ''}`, '#/money');
@@ -636,9 +718,16 @@ api.get('/settings', requireChief, (req, res) => {
 api.put('/settings', requireChief, (req, res) => {
   tx(() => {
     for (const k of SETTINGS_KEYS) {
-      if (k !== 'ical_status' && req.body[k] !== undefined) setSetting(k, req.body[k]);
+      if (k === 'ical_status' || req.body[k] === undefined) continue;
+      const changed = ['ical', 'times'].includes(k) && JSON.stringify(getSetting(k)) !== JSON.stringify(req.body[k]);
+      setSetting(k, req.body[k]);
+      if (changed && k === 'ical') recordCleaningEvent(null, req.user, 'Изменён список календарей iCal');
+      if (changed && k === 'times') recordCleaningEvent(null, req.user, 'Изменено расписание заезда и выезда');
     }
-    if (req.body.templates !== undefined) syncOpenChecklists();
+    if (req.body.templates !== undefined) {
+      syncOpenChecklists();
+      recordCleaningEvent(null, req.user, 'Обновлены чек-листы незавершённых уборок');
+    }
   });
   res.json({ ok: true });
 });
@@ -649,7 +738,9 @@ api.post('/cleanings/:id/rating', requireChief, (req, res) => {
   if (c.status !== 'done') fail(400, 'Оценить можно завершённую уборку');
   const rating = Math.round(+req.body.rating);
   if (!(rating >= 1 && rating <= 5)) fail(400, 'Оценка от 1 до 5');
-  run('UPDATE cleanings SET rating = ? WHERE id = ?', rating, c.id);
+  if (rating !== c.rating) changeCleaning(req, c, 'Поставлена оценка', `${rating} из 5`, () => {
+    run('UPDATE cleanings SET rating = ? WHERE id = ?', rating, c.id);
+  });
   if (c.cleaner_id && !c.rating) notify(c.cleaner_id, 'Шеф оценил уборку', `${describe(c)}: ${'★'.repeat(rating)}${'☆'.repeat(5 - rating)}`, `#/cleaning/${c.id}`);
   res.json({ ok: true });
 });
@@ -717,7 +808,7 @@ api.post('/demo/switch', (req, res) => {
 });
 
 api.post('/ical/sync', requireChief, async (req, res) => {
-  res.json(await syncIcal());
+  res.json(await syncIcal(req.user));
 });
 
 // ================= errors =================

@@ -78,18 +78,24 @@ test('cleaning cards use actual work dates and current booking data', async (t) 
   assert.equal((await request('ical/sync', 'POST')).ok, false);
   assert.equal((await request(`cleanings/${upcoming.id}`)).next_checkin, '2026-11-26');
   assert.equal((await request('apartment-status')).bookingSyncUncertain, true);
+  const failedSync = (await request('cleaning-audit?scope=settings')).events[0];
+  assert.equal(failedSync.outcome, 'failed');
+  assert.match(failedSync.detail, /Ответ не содержит календарь iCal/);
 
   body = calendar(event('current', '20261122', '20261124'));
   await request('ical/sync', 'POST');
   assert.equal((await request(`cleanings/${upcoming.id}`)).next_checkin, null);
   assert.equal((await request('apartment-status')).bookingSyncUncertain, false);
 
-  await request(`cleanings/${upcoming.id}/cancel`, 'POST');
+  await request(`cleanings/${upcoming.id}/cancel`, 'POST', { json: { reason: 'Гости попросили перенести' } });
   const cancelledHistory = await request('cleanings?from=2026-11-01&to=2026-11-30&status=done,cancelled');
   const cancelled = cancelledHistory.find((c) => c.id === upcoming.id);
   assert.equal(cancelled.cancelled_by, 'Chief');
   assert.match(cancelled.cancelled_at, /^2026-11-22 /);
   assert.equal(cancelled.cancelled_manually, 1);
+  const cancelledAudit = await request(`cleaning-audit?cleaning_id=${upcoming.id}`);
+  assert.equal(cancelledAudit.events[0].actor_name, 'Chief');
+  assert.match(cancelledAudit.events[0].detail, /Гости попросили перенести/);
   await request('ical/sync', 'POST');
   assert.equal((await request(`cleanings/${upcoming.id}`)).status, 'cancelled');
   assert.deepEqual(await request('cleanings?from=2026-11-24&to=2026-11-24&status=unassigned'), []);
@@ -120,4 +126,30 @@ test('cleaning cards use actual work dates and current booking data', async (t) 
   const restored = await request(`cleanings/${today.id}`);
   assert.equal(restored.status, 'in_progress');
   assert.equal(restored.started_at, active.started_at);
+
+  await request(`cleanings/${today.id}/inspection`, 'POST', asCleaner);
+  const item = restored.checklist.find((c) => !c.photo_required);
+  await request(`checklist/${item.id}/toggle`, 'POST', asCleaner);
+  await request(`cleanings/${today.id}/finish`, 'POST', { ...asCleaner, json: {} });
+  const { events } = await request(`cleaning-audit?cleaning_id=${today.id}`);
+  const blocked = events.find((e) => e.action === 'Отмена уборки');
+  assert.equal(blocked.actor_name, 'Chief');
+  assert.equal(blocked.outcome, 'blocked');
+  assert.match(blocked.detail, /уже начала/);
+  assert.equal(events.find((e) => e.action === 'Уборка начата').actor_name, 'Cleaner');
+  assert.equal(events.find((e) => e.action === 'Отмечен пункт чек-листа').actor_role, 'cleaner');
+  assert.equal(events[0].action, 'Уборка завершена');
+  const review = events.find((e) => e.action === 'Назначение сохранено');
+  assert.equal(review.actor_role, 'system');
+  assert.match(review.detail, /выезд отсутствует/i);
+  const sync = await request(`cleaning-audit?sync_id=${review.sync_id}`);
+  assert.equal(sync.events.find((e) => e.id === review.sync_id).actor_name, 'Chief');
+  await request('cleaning-audit', 'GET', { ...asCleaner, status: 403 });
+
+  await request(`cleanings/${today.id}`, 'DELETE');
+  const newCleaning = await request('cleanings', 'POST', { json: { date: '2026-11-30' } });
+  assert.notEqual(newCleaning.id, today.id);
+  const deleted = await request(`cleaning-audit?cleaning_id=${today.id}`);
+  assert.equal(deleted.events[0].action, 'Уборка удалена');
+  assert.equal(deleted.events[0].cleaning_exists, 0);
 });

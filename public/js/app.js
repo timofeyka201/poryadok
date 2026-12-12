@@ -7,6 +7,7 @@ import { purchasesView } from './views/purchases.js';
 import { problemsView } from './views/problems.js';
 import { moneyView } from './views/money.js';
 import { historyView } from './views/history.js';
+import { auditView } from './views/audit.js';
 import { availabilityView } from './views/availability.js';
 import { statsView } from './views/stats.js';
 import { moreView, profileView, teamView, templatesView, settingsView, bookingsView } from './views/more.js';
@@ -19,6 +20,9 @@ const routes = [
   ['/problems', problemsView],
   ['/money', moneyView],
   ['/history', historyView],
+  ['/audit', auditView],
+  ['/audit/cleaning/:id', auditView],
+  ['/audit/sync/:sync', auditView],
   ['/availability', availabilityView],
   ['/stats', statsView],
   ['/more', moreView],
